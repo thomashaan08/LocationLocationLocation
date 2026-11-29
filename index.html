@@ -173,6 +173,7 @@
     }
 
     .pcard-badge.rival { background: #7a3db8; }
+    .pcard-badge.strong { background: #b8452a; }
 
     .pcard-stats {
       display: grid;
@@ -274,8 +275,10 @@
       padding: 28px 32px;
       text-align: center;
       box-shadow: 0 8px 40px rgba(0,0,0,0.3);
-      max-width: 420px;
+      max-width: 500px;
       width: 90%;
+      max-height: 94vh;
+      overflow-y: auto;
     }
 
     #setup-box h2 {
@@ -315,12 +318,17 @@
     }
 
     .toggle-group {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(4, auto);
       gap: 4px;
     }
 
+    @media (max-width: 540px) {
+      .toggle-group { grid-template-columns: repeat(2, 1fr); }
+    }
+
     .toggle-btn {
-      padding: 5px 12px;
+      padding: 5px 10px;
       border-radius: 6px;
       border: 1.5px solid #ccc;
       background: #f5f5f5;
@@ -341,6 +349,11 @@
     .toggle-btn.active.rival-btn {
       background: #7a3db8;
       border-color: #7a3db8;
+    }
+
+    .toggle-btn.active.strong-btn {
+      background: #b8452a;
+      border-color: #b8452a;
     }
 
     #setup-start {
@@ -421,11 +434,403 @@
         <b>Greedy AI</b> maximises own area.
         <b>Rival AI</b> maximises lead over the strongest opponent
         (budget&nbsp;+&nbsp;area) minus (best opponent's budget&nbsp;+&nbsp;area).
+        <b>Strong AI</b> plays out thousands of simulated games from its best
+        candidate moves and picks the one that wins most often. It always
+        thinks for exactly 5&nbsp;seconds.
       </p>
       <div id="player-setup"></div>
       <button id="setup-start" onclick="startGame()">Start Game</button>
     </div>
   </div>
+
+<!-- Strong AI search engine. Kept free of DOM access: it is also run inside a
+     Web Worker (via StrongAIFactory.toString()), see the Strong AI driver below. -->
+<script id="strong-ai-engine">
+// <strong-ai-engine>
+function StrongAIFactory() {
+  'use strict';
+  // ── Constants mirrored from the game rules ────────────────────────────────
+  const MIN_D2   = 0.05 * 0.05;   // min Euclidean distance between stores, squared
+  const EXACT_RES = 300;          // the game's own Voronoi resolution
+  const R  = 40, NC = R * R;      // fast simulation resolution
+  const CAP = 512;                // max stores in a simulation
+  const CX = new Float64Array(NC), CY = new Float64Array(NC);
+  for (let row = 0; row < R; row++) for (let col = 0; col < R; col++) {
+    CX[row * R + col] = col / (R - 1);
+    CY[row * R + col] = 1 - row / (R - 1);
+  }
+
+  function makeRng(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ── Fast incremental game simulation ──────────────────────────────────────
+  class Sim {
+    constructor() {
+      this.n = 0;
+      this.sx = new Float64Array(CAP); this.sy = new Float64Array(CAP);
+      this.so = new Int8Array(CAP);    this.sc = new Int32Array(CAP);
+      this.near = new Int16Array(NC).fill(-1);
+      this.dist = new Float64Array(NC).fill(Infinity);
+      this.pc = new Int32Array(4);
+      this.budgets = new Float64Array(4);
+      this.counts = new Int32Array(4);
+      this.alive = new Uint8Array(4);
+      this.turn = 0; this.over = false; this.winner = -1; this.moves = 0;
+    }
+    copyFrom(o) {
+      const n = o.n; this.n = n;
+      this.sx.set(o.sx.subarray(0, n)); this.sy.set(o.sy.subarray(0, n));
+      this.so.set(o.so.subarray(0, n)); this.sc.set(o.sc.subarray(0, n));
+      this.near.set(o.near); this.dist.set(o.dist);
+      this.pc.set(o.pc); this.budgets.set(o.budgets); this.counts.set(o.counts); this.alive.set(o.alive);
+      this.turn = o.turn; this.over = o.over; this.winner = o.winner; this.moves = o.moves;
+      return this;
+    }
+    valid(x, y) {
+      for (let k = 0; k < this.n; k++) {
+        const dx = x - this.sx[k], dy = y - this.sy[k];
+        if (dx * dx + dy * dy < MIN_D2) return false;
+      }
+      return true;
+    }
+    addStore(x, y, ci) {
+      const idx = this.n++;
+      this.sx[idx] = x; this.sy[idx] = y; this.so[idx] = ci; this.sc[idx] = 0;
+      const near = this.near, dist = this.dist, sc = this.sc, so = this.so, pc = this.pc;
+      for (let c = 0; c < NC; c++) {
+        const d = Math.abs(CX[c] - x) + Math.abs(CY[c] - y);
+        if (d < dist[c]) {
+          const p = near[c];
+          if (p >= 0) { sc[p]--; pc[so[p]]--; }
+          near[c] = idx; dist[c] = d; sc[idx]++; pc[ci]++;
+        }
+      }
+    }
+    removeStore(s) {
+      const near = this.near, dist = this.dist, sc = this.sc, so = this.so, pc = this.pc;
+      const sx = this.sx, sy = this.sy, n = this.n, o = so[s];
+      for (let c = 0; c < NC; c++) {
+        if (near[c] !== s) continue;
+        let bd = Infinity, bk = -1;
+        const x = CX[c], y = CY[c];
+        for (let k = 0; k < n; k++) {
+          if (k === s) continue;
+          const d = Math.abs(x - sx[k]) + Math.abs(y - sy[k]);
+          if (d < bd) { bd = d; bk = k; }
+        }
+        pc[o]--;
+        near[c] = bk; dist[c] = bd;
+        if (bk >= 0) { sc[bk]++; pc[so[bk]]++; }
+      }
+      const last = n - 1;
+      if (s !== last) {
+        sx[s] = sx[last]; sy[s] = sy[last]; so[s] = so[last]; sc[s] = sc[last];
+        for (let c = 0; c < NC; c++) if (near[c] === last) near[c] = s;
+      }
+      this.n = last;
+    }
+    settle(ci, mt, exactBudgets) {
+      // Budget update for every player, identical in form to updateBudgets().
+      if (exactBudgets) this.budgets.set(exactBudgets);
+      else {
+        for (let i = 0; i < 4; i++) {
+          let cost = 10 * this.counts[i];
+          if (i === ci) cost += (mt === 1 ? 25 : -15);
+          this.budgets[i] += this.pc[i] * 100 / NC - cost;
+        }
+      }
+      this.moves++;
+      if (this.budgets[ci] < 0 && this.counts[ci] === 0) this.alive[ci] = 0;
+      if (this.checkWin()) return;
+      this.advance(); this.prepare();
+    }
+    place(x, y, exactBudgets) {
+      const ci = this.turn;
+      this.addStore(x, y, ci); this.counts[ci]++;
+      this.settle(ci, 1, exactBudgets);
+    }
+    remove(s, exactBudgets) {
+      const ci = this.turn;
+      this.removeStore(s); this.counts[ci]--;
+      this.settle(ci, 2, exactBudgets);
+    }
+    skip() { this.moves++; this.advance(); this.prepare(); }
+    checkWin() {
+      let n = 0, w = -1;
+      for (let i = 0; i < 4; i++) if (this.alive[i]) { n++; w = i; }
+      if (n > 1) return false;
+      this.over = true; this.winner = n === 1 ? w : -1;
+      return true;
+    }
+    advance() {
+      for (let i = 0; i < 4; i++) { this.turn = (this.turn + 1) % 4; if (this.alive[this.turn]) break; }
+    }
+    prepare() {
+      for (let pass = 0; pass < 4; pass++) {
+        const t = this.turn;
+        if (!this.alive[t]) { this.advance(); continue; }
+        if (this.budgets[t] < 0 && this.counts[t] === 0) {
+          this.alive[t] = 0;
+          if (this.checkWin()) return;
+          this.advance(); continue;
+        }
+        break;
+      }
+    }
+    // Cells a new store at (x,y) would take from *other* players.
+    gain(x, y, ci) {
+      const near = this.near, dist = this.dist, so = this.so;
+      let g = 0;
+      for (let c = 0; c < NC; c++) {
+        const d = Math.abs(CX[c] - x) + Math.abs(CY[c] - y);
+        if (d < dist[c]) { const p = near[c]; if (p < 0 || so[p] !== ci) g++; }
+      }
+      return g;
+    }
+    // Cells taken from each player (into out[4]).
+    gainBy(x, y, out) {
+      out[0] = out[1] = out[2] = out[3] = 0;
+      const near = this.near, dist = this.dist, so = this.so;
+      let empty = 0;
+      for (let c = 0; c < NC; c++) {
+        const d = Math.abs(CX[c] - x) + Math.abs(CY[c] - y);
+        if (d < dist[c]) { const p = near[c]; if (p < 0) empty++; else out[so[p]]++; }
+      }
+      return empty;
+    }
+  }
+
+  // ── Rollout policy ─────────────────────────────────────────────────────────
+  // models[ci]: 0 = greedy-area (Greedy AI, humans, ourselves),
+  //             1 = relative-score (Rival AI).
+  const K_SAMPLES = 8, EPS = 0.1;
+  const tk = [0, 0, 0, 0];
+  function rivalScore(sim, ci, empty) {
+    // ind_i = budget_i + 2*area_i - cost_i after the move (cost common to all
+    // except the mover's +25, which does not change the arg-max).
+    let bestOther = -Infinity, mine = 0;
+    for (let i = 0; i < 4; i++) {
+      let cells = sim.pc[i] - tk[i];
+      if (i === ci) { cells = sim.pc[i] + empty; for (let j = 0; j < 4; j++) if (j !== ci) cells += tk[j]; }
+      const v = sim.budgets[i] + 200 * cells / NC - 10 * (sim.counts[i] + (i === ci ? 1 : 0));
+      if (i === ci) mine = v; else if (v > bestOther) bestOther = v;
+    }
+    return mine - bestOther;
+  }
+  function policyStep(sim, rng, models) {
+    const ci = sim.turn, model = models ? models[ci] : 0;
+    if (sim.budgets[ci] >= 0) {
+      let bx = -1, by = -1, bg = -Infinity, rx = -1, ry = -1;
+      for (let t = 0; t < K_SAMPLES; t++) {
+        let x, y, ok = false;
+        for (let tries = 0; tries < 12; tries++) {
+          x = rng(); y = rng();
+          if (sim.valid(x, y)) { ok = true; break; }
+        }
+        if (!ok) continue;
+        if (rx < 0) { rx = x; ry = y; }
+        let g;
+        if (model === 1) g = rivalScore(sim, ci, sim.gainBy(x, y, tk));
+        else g = sim.gain(x, y, ci);
+        if (g > bg) { bg = g; bx = x; by = y; }
+      }
+      if (bx < 0) { sim.skip(); return; }
+      if (rng() < EPS) sim.place(rx, ry); else sim.place(bx, by);
+    } else {
+      let bs = -1, ba = Infinity, cnt = 0, rs = -1;
+      for (let k = 0; k < sim.n; k++) {
+        if (sim.so[k] !== ci) continue;
+        cnt++;
+        if (rng() * cnt < 1) rs = k;
+        if (sim.sc[k] < ba) { ba = sim.sc[k]; bs = k; }
+      }
+      if (bs < 0) { sim.skip(); return; }
+      sim.remove(rng() < EPS ? rs : bs);
+    }
+  }
+
+  const MAX_ROLLOUT_MOVES = 260;
+  function rollout(sim, me, rng, models) {
+    const start = sim.moves;
+    while (!sim.over && sim.moves - start < MAX_ROLLOUT_MOVES) policyStep(sim, rng, models);
+    if (sim.over) return sim.winner === me ? 1 : (sim.winner < 0 ? 0.25 : 0);
+    if (!sim.alive[me]) return 0;
+    // Unfinished: share of positive wealth among survivors.
+    let tot = 0;
+    for (let i = 0; i < 4; i++) if (sim.alive[i]) tot += Math.max(1, sim.budgets[i] + 40 * sim.counts[i]);
+    return Math.max(1, sim.budgets[me] + 40 * sim.counts[me]) / tot;
+  }
+
+  // ── Exact budget evaluation at the game's resolution ──────────────────────
+  function exactBudgets(state, pts, ci, mt, counts) {
+    const cnt = [0, 0, 0, 0], res = EXACT_RES, total = res * res;
+    if (pts.length) {
+      const n = pts.length, xs = new Float64Array(n), ys = new Float64Array(n), os = new Int8Array(n);
+      for (let k = 0; k < n; k++) { xs[k] = pts[k].x; ys[k] = pts[k].y; os[k] = pts[k].ci; }
+      for (let row = 0; row < res; row++) {
+        const gy = 1 - row / (res - 1);
+        for (let col = 0; col < res; col++) {
+          const gx = col / (res - 1);
+          let minD = Infinity, nn = -1;
+          for (let k = 0; k < n; k++) {
+            const D = Math.abs(gx - xs[k]) + Math.abs(gy - ys[k]);
+            if (D < minD) { minD = D; nn = os[k]; }
+          }
+          cnt[nn]++;
+        }
+      }
+    }
+    const b = state.budgets.slice();
+    for (let i = 0; i < 4; i++) {
+      let cost = 10 * counts[i];
+      if (i === ci) cost += (mt === 1 ? 25 : -15);
+      b[i] += cnt[i] / total * 100 - cost;
+    }
+    return b;
+  }
+
+  // ── Candidate generation ──────────────────────────────────────────────────
+  function placementCandidates(root, state, rng) {
+    const ci = state.turn, G = 24, out = [];
+    const taken = [0, 0, 0, 0];
+    const grid = [];
+    for (let r = 0; r < G; r++) for (let c = 0; c < G; c++) {
+      const x = (c + 0.5) / G, y = (r + 0.5) / G;
+      if (!root.valid(x, y)) continue;
+      const empty = root.gainBy(x, y, taken);
+      let others = empty;
+      for (let i = 0; i < 4; i++) if (i !== ci) others += taken[i];
+      grid.push({ x, y, A: others + rng() * 0.5, t: taken.slice() });
+    }
+    // Opponent of interest: the most vulnerable alive opponent, and the leader.
+    let weak = -1, lead = -1, wv = Infinity, lv = -Infinity;
+    for (let i = 0; i < 4; i++) {
+      if (i === ci || !state.alive[i]) continue;
+      const v = state.budgets[i] + 30 * state.counts[i];
+      if (v < wv) { wv = v; weak = i; }
+      if (v > lv) { lv = v; lead = i; }
+    }
+    const pick = (key, num, sep) => {
+      const sorted = grid.slice().sort((a, b) => key(b) - key(a));
+      let added = 0;
+      for (const g of sorted) {
+        if (added >= num) break;
+        let ok = true;
+        for (const o of out) {
+          const dx = o.x - g.x, dy = o.y - g.y;
+          if (dx * dx + dy * dy < sep * sep) { ok = false; break; }
+        }
+        if (ok) { out.push(g); added++; }
+      }
+    };
+    pick(g => g.A, 14, 0.07);
+    if (weak >= 0) pick(g => g.t[weak] * 4 + g.A, 4, 0.05);
+    if (lead >= 0 && lead !== weak) pick(g => g.t[lead] * 4 + g.A, 3, 0.05);
+    // A few random valid points for diversity.
+    for (let t = 0, added = 0; t < 60 && added < 3; t++) {
+      const x = 0.03 + 0.94 * rng(), y = 0.03 + 0.94 * rng();
+      if (root.valid(x, y)) { out.push({ x, y }); added++; }
+    }
+    return out.map(g => ({ type: 'place', x: g.x, y: g.y }));
+  }
+
+  // ── Search (time-bounded sequential halving over root moves) ──────────────
+  function createSearch(state, opts) {
+    const timeMs = opts.timeMs, t0 = Date.now(), deadline = t0 + timeMs;
+    const seed = (opts.seed >>> 0) || 12345;
+    const rng = makeRng(seed);
+    const me = state.turn;
+    // Opponent models from known player types (2 = Rival AI); everyone else greedy.
+    const models = [0, 1, 2, 3].map(i => (opts.types && opts.types[i] === 2) ? 1 : 0);
+    models[me] = 0;
+
+    const root = new Sim();
+    for (const p of state.pts) root.addStore(p.x, p.y, p.ci);
+    root.budgets.set(state.budgets); root.counts.set(state.counts);
+    for (let i = 0; i < 4; i++) root.alive[i] = state.alive[i] ? 1 : 0;
+    root.turn = me;
+
+    let actions;
+    if (state.budgets[me] >= 0) actions = placementCandidates(root, state, rng);
+    else {
+      actions = [];
+      state.pts.forEach((p, i) => { if (p.ci === me) actions.push({ type: 'remove', idx: i }); });
+    }
+    if (actions.length === 0) {
+      return { done: () => true, step() {}, result: () => ({ type: 'skip', sims: 0 }) };
+    }
+
+    // Build child states with exact budgets.
+    const arms = [];
+    for (const a of actions) {
+      if (Date.now() > deadline - 50 && arms.length > 0) break;
+      const child = new Sim().copyFrom(root);
+      let pts, counts = state.counts.slice();
+      if (a.type === 'place') { pts = state.pts.concat({ x: a.x, y: a.y, ci: me }); counts[me]++; }
+      else { pts = state.pts.filter((_, i) => i !== a.idx); counts[me]--; }
+      const eb = exactBudgets(state, pts, me, a.type === 'place' ? 1 : 2, counts);
+      if (a.type === 'place') child.place(a.x, a.y, eb); else child.remove(a.idx, eb);
+      arms.push({ a, child, n: 0, w: 0, alive: true });
+    }
+
+    const scratch = new Sim();
+    let sims = 0, rolloutIdx = 0;
+    let live = arms.slice();
+    let roundsLeft = Math.max(1, Math.ceil(Math.log2(live.length)));
+    let roundEnd = Date.now() + (deadline - Date.now()) / roundsLeft;
+    // Common random numbers: rollout i uses the same seed for every arm.
+    const armSeq = new Int32Array(arms.length);
+
+    function oneRollout(arm, ai) {
+      const i = armSeq[ai]++;
+      scratch.copyFrom(arm.child);
+      const r = scratch.over ? (scratch.winner === me ? 1 : 0) : rollout(scratch, me, makeRng(seed * 7919 + i * 104729), models);
+      arm.n++; arm.w += r; sims++;
+    }
+    const mean = a => a.n ? a.w / a.n : 0;
+
+    function step(sliceMs) {
+      const sliceEnd = Math.min(deadline, Date.now() + sliceMs);
+      while (Date.now() < sliceEnd) {
+        // One sweep: give every live arm one more rollout (equal allocation per round).
+        for (const arm of live) oneRollout(arm, arms.indexOf(arm));
+        if (Date.now() >= roundEnd && live.length > 1) {
+          live.sort((p, q) => mean(q) - mean(p));
+          live = live.slice(0, Math.max(1, Math.ceil(live.length / 2)));
+          roundsLeft = Math.max(1, roundsLeft - 1);
+          roundEnd = Date.now() + (deadline - Date.now()) / roundsLeft;
+        }
+        if (live.length === 1) break;
+      }
+    }
+    function done() { return Date.now() >= deadline || live.length === 1; }
+    function result() {
+      const pool = live.length ? live : arms;
+      let best = pool[0];
+      for (const a of pool) if (mean(a) > mean(best)) best = a;
+      return Object.assign({}, best.a, { sims, winRate: mean(best), arms: arms.length, elapsed: Date.now() - t0 });
+    }
+    return { step, done, result, progress: () => ({ sims, best: Math.max(...live.map(mean)) }) };
+  }
+
+  function think(state, opts) {
+    const s = createSearch(state, opts);
+    while (!s.done()) s.step(100);
+    return s.result();
+  }
+
+  return { createSearch, think, Sim, policyStep, makeRng };
+}
+// </strong-ai-engine>
+</script>
 
 <script>
 'use strict';
@@ -475,7 +880,8 @@ const AI_VRES     = 70;   // resolution for fast area evaluation
 const AI_GRID     = 16;   // candidate grid size (AI_GRID × AI_GRID positions)
 const AI_DELAY_MS = 450;  // ms before AI executes, so board update is visible
 
-// Player types: 0 = human, 1 = Greedy AI (max area), 2 = Rival AI (max relative score)
+// Player types: 0 = human, 1 = Greedy AI (max area), 2 = Rival AI (max relative score),
+//               3 = Strong AI (Monte Carlo search, see strong-ai-engine script)
 let playerType = [0, 0, 0, 0];
 
 // ── Mutable game state ────────────────────────────────────────────────────────
@@ -747,6 +1153,137 @@ function updateBudgets(activeCi, movetype) {
   }
 }
 
+// ── Strong AI driver ──────────────────────────────────────────────────────────
+// The search itself lives in StrongAIFactory (separate <script> block above).
+// It runs in a Web Worker so the page stays responsive, searches for
+// STRONG_SEARCH_MS, and the move is applied exactly STRONG_THINK_MS after the
+// turn began, however long the search actually took.
+const STRONG_THINK_MS  = 5000;
+const STRONG_SEARCH_MS = 4700;   // leaves headroom for worker start-up and messaging
+
+let strongWorker = null;
+let strongToken  = 0;            // identifies the current request; stale replies are ignored
+let strongTimer  = null;         // countdown display interval
+let strongSims   = 0;
+
+function getStrongWorker() {
+  if (strongWorker !== null) return strongWorker;
+  try {
+    const src = `const SAI = (${StrongAIFactory.toString()})();
+      onmessage = e => {
+        const { token, state, opts } = e.data;
+        const search = SAI.createSearch(state, opts);
+        while (!search.done()) {
+          search.step(150);
+          postMessage({ token, progress: search.progress() });
+        }
+        postMessage({ token, result: search.result() });
+      };`;
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    strongWorker = new Worker(url);
+  } catch (err) {
+    strongWorker = false;        // fall back to searching on the main thread
+  }
+  return strongWorker;
+}
+
+function startStrongThink() {
+  const token = ++strongToken;
+  const t0    = performance.now();
+  const state = {
+    pts:     pts.map(p => ({ x: p.x, y: p.y, ci: p.ci })),
+    budgets: budgets.slice(),
+    counts:  counts.slice(),
+    alive:   alive.slice(),
+    turn,
+  };
+  const opts = {
+    timeMs: STRONG_SEARCH_MS,
+    seed:   (Math.random() * 0xffffffff) >>> 0,
+    types:  playerType.slice(),
+  };
+
+  strongSims = 0;
+  const hint = document.getElementById('action-hint');
+  const who  = `${NAMES[COLORS[turn]]} (Strong AI)`;
+  const tick = () => {
+    const left = Math.max(0, STRONG_THINK_MS - (performance.now() - t0)) / 1000;
+    hint.textContent = `${who} is thinking… ${left.toFixed(1)}s`
+      + (strongSims ? ` · ${strongSims.toLocaleString()} games simulated` : '');
+  };
+  clearInterval(strongTimer);
+  strongTimer = setInterval(tick, 100);
+  tick();
+
+  const finish = result => {
+    if (token !== strongToken || over) return;
+    const wait = Math.max(0, STRONG_THINK_MS - (performance.now() - t0));
+    setTimeout(() => {
+      if (token !== strongToken || over) return;
+      clearInterval(strongTimer);
+      applyAIAction(result);
+    }, wait);
+  };
+
+  const worker = getStrongWorker();
+  if (worker) {
+    worker.onmessage = e => {
+      if (e.data.token !== token) return;
+      if (e.data.progress) strongSims = e.data.progress.sims;
+      if (e.data.result) { strongSims = e.data.result.sims; finish(e.data.result); }
+    };
+    worker.onerror = () => {          // worker unavailable at runtime: redo on main thread
+      strongWorker = false;
+      runStrongOnMainThread(state, opts, token, finish);
+    };
+    worker.postMessage({ token, state, opts });
+  } else {
+    runStrongOnMainThread(state, opts, token, finish);
+  }
+}
+
+// Fallback: same search, sliced into short chunks so the UI keeps updating.
+let strongEngine = null;
+function runStrongOnMainThread(state, opts, token, finish) {
+  if (!strongEngine) strongEngine = StrongAIFactory();
+  const search = strongEngine.createSearch(state, opts);
+  const chunk = () => {
+    if (token !== strongToken) return;
+    if (search.done()) { const r = search.result(); strongSims = r.sims; finish(r); return; }
+    search.step(40);
+    strongSims = search.progress().sims;
+    setTimeout(chunk, 0);
+  };
+  chunk();
+}
+
+// Apply a decided action {type:'place',x,y} | {type:'remove',idx} | {type:'skip'}
+// for the current player, with the same bookkeeping as a human or classic AI move.
+function applyAIAction(action) {
+  if (over) return;
+  const ci = turn;
+
+  if (action.type === 'place') {
+    pts.push({ x: action.x, y: action.y, ci });
+    counts[ci]++;
+    updateBudgets(ci, 1);
+  } else if (action.type === 'remove' && pts[action.idx] && pts[action.idx].ci === ci) {
+    pts.splice(action.idx, 1);
+    counts[ci]--;
+    updateBudgets(ci, 2);
+  } else {
+    advanceTurn();
+    prepareTurn();
+    return;
+  }
+
+  if (budgets[ci] < 0 && counts[ci] === 0) alive[ci] = false;
+  if (checkWin()) { draw(); updateUI(); drawGraphs(); return; }
+
+  advanceTurn();
+  prepareTurn();
+}
+
 // ── Live graphs ───────────────────────────────────────────────────────────────
 const GW = 282, GH = 168;
 const GP = { top: 14, right: 10, bottom: 30, left: 42 };
@@ -899,7 +1436,9 @@ function prepareTurn() {
   draw();
   drawGraphs();
 
-  if (!over && playerType[turn] !== 0) {
+  if (!over && playerType[turn] === 3) {
+    startStrongThink();
+  } else if (!over && playerType[turn] !== 0) {
     setTimeout(aiMove, AI_DELAY_MS);
   }
 }
@@ -970,7 +1509,7 @@ canvas.addEventListener('touchstart', e => {
 // ── Scoreboard ────────────────────────────────────────────────────────────────
 const scoreboard = document.getElementById('scoreboard');
 
-const AI_LABEL = ['', 'Greedy', 'Rival'];
+const AI_LABEL = ['', 'Greedy', 'Rival', 'Strong'];
 
 function updateUI() {
   const tc = COLORS[turn];
@@ -1016,6 +1555,7 @@ function updateUI() {
     let badge = '';
     if (playerType[ci] === 1) badge = '<span class="pcard-badge">Greedy</span>';
     if (playerType[ci] === 2) badge = '<span class="pcard-badge rival">Rival</span>';
+    if (playerType[ci] === 3) badge = '<span class="pcard-badge strong">Strong</span>';
 
     card.innerHTML = `
       <div class="pcard-name">${NAMES[c]}${badge}${!alive[ci] ? ' 💀' : ''}</div>
@@ -1069,6 +1609,7 @@ function buildSetupRows() {
         <button class="toggle-btn active"  id="p${ci}-t0" onclick="setPlayerType(${ci},0)">Human</button>
         <button class="toggle-btn"         id="p${ci}-t1" onclick="setPlayerType(${ci},1)">Greedy AI</button>
         <button class="toggle-btn rival-btn" id="p${ci}-t2" onclick="setPlayerType(${ci},2)">Rival AI</button>
+        <button class="toggle-btn strong-btn" id="p${ci}-t3" onclick="setPlayerType(${ci},3)">Strong AI</button>
       </div>`;
     container.appendChild(row);
   }
@@ -1076,7 +1617,7 @@ function buildSetupRows() {
 
 function setPlayerType(ci, type) {
   playerType[ci] = type;
-  for (let t = 0; t < 3; t++) {
+  for (let t = 0; t < 4; t++) {
     const btn = document.getElementById(`p${ci}-t${t}`);
     btn.classList.toggle('active', t === type);
   }
@@ -1109,6 +1650,8 @@ function initGameState() {
 }
 
 function resetGame() {
+  strongToken++;
+  clearInterval(strongTimer);
   document.getElementById('overlay').classList.remove('show');
   playerType = [0, 0, 0, 0];
   buildSetupRows();
